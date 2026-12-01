@@ -22,13 +22,19 @@ Weight, reps and the +P/+RP count are entered on the app's own number pad (digit
 
 ### Weeks
 
-The app moves to the new week by itself when it's next opened, including when iOS resumes it without a fresh load (checked on resume, focus and every 30 seconds). If you go to another week on purpose, it stays there and shows a warning that sets you tick are saved to that week. If sets were ever ticked on one week's days but saved under an earlier week, a banner offers to move them; any set already logged in its own week stays put.
+There's no calendar week. The list stays until every exercise in it is logged or skipped, however many days that takes, and then a fresh list starts straight away (with **Undo** for a few seconds, in case the last tick was a slip). The app still counts these weeks so that weeks 6 and 12 are deloads.
+
+To leave something out on purpose, tap **Skip** on the exercise; any sets already logged stay logged. **Skip the rest of …** at the bottom of a session skips everything left in it, and **Settings > Weeks > Skip everything left** moves straight to a fresh list. Skipped exercises show greyed out with **Unskip**, and are hidden under **To do**.
+
+**Settings > Weeks** shows the current week number and what's left, and lists previous weeks. Open one to check or correct it; changes there are saved to that week.
+
+Updating from 1.5 (which reset every Monday) converts each calendar week to the week number it showed, and carries on from the latest week with anything logged. If the week before it wasn't finished and sets logged since would fill its gaps, a banner offers once to move them back. An untouched copy of the 1.5 log is kept on the phone under `sc44:data-v1`.
 
 ### Rest times
 
 Every set you tick records its rest: the time since you ticked the previous set of the same exercise that day. It runs tick to tick, so it includes doing the set itself and any superset partner. Gaps under 20 s (sets ticked together) or over 20 minutes (a break) aren't counted. The set row shows it, e.g. "Rest 2:41". Sets logged before 1.5 have their rest worked out from their tick times.
 
-**Insights** shows, for this week, the last 4 weeks or everything:
+**Insights** shows, for the week on screen, the last 4 weeks or everything:
 
 - **Rest vs plan**: per exercise, the plan's time between sets (its rests in the superset plus about 45 s per set) against your typical (median) time, flagged when more than 30 s apart.
 - **Rest vs reps**: for each exercise, back-off sets at the weight you've used most, as a dot chart of reps against rest. From 3 sets it draws the chart; from 6 it adds a trend line and says whether more rest has meant more reps, and by roughly how many per extra 30 s. Tap a dot for its details; **Show the sets** lists them.
@@ -56,14 +62,16 @@ Logged sets are keyed by exercise id (`bench_0` = bench, top set), so keep exist
 
 ## Data format (for the native app later)
 
-`localStorage["sc44:data"]` and the backup file's `data` field:
+`localStorage["sc44:data"]` and the backup file's `data` field (format 2, from app 1.6; restoring a format 1 backup converts it the same way as the update):
 
 ```json
 {
-  "v": 1,
-  "weeks": { "2026-11-09": { "sets": { "bench_1": { "w": 107.5, "r": 9, "x": null, "v": "Barbell bench press", "d": "2026-11-10", "t": "2026-11-10T12:04:10.000Z", "loc": null, "rest": 190 } } } },
+  "v": 2,
+  "cur": 4,
+  "weeks": { "3": { "skip": { "neckf": true }, "sets": {} }, "4": { "sets": { "bench_1": { "w": 107.5, "r": 9, "x": null, "v": "Barbell bench press", "d": "2026-11-10", "t": "2026-11-10T12:04:10.000Z", "loc": null, "rest": 190 } } } },
   "settings": {
     "blockStart": "2026-11-09",
+    "carry": { "from": 4, "into": 3 },
     "custom": { "hack": [{ "n": "Belt squat", "machine": true }] },
     "choice": { "hack": { "v": "Belt squat", "loc": "home" }, "bench": { "v": "DB bench press", "loc": null } }
   },
@@ -71,4 +79,4 @@ Logged sets are keyed by exercise id (`bench_0` = bench, top set), so keep exist
 }
 ```
 
-`w` kg (added kg for pull-ups), `r` reps, `x` partials or rest-pause reps on the top set, `v` exercise actually done (plan, swap or your own), `d` date logged, `t` time logged (from 1.2), `loc` work or home, `rest` seconds since the previous set of the same exercise that day (from 1.5; `null` when there wasn't one within 20 s–20 min; missing on older sets, where it's worked out from `t`). Weeks are keyed by their Monday. `loc` is `work`/`home` for machine and cable exercises and `null` for free weights (sets from 1.0–1.2 always carry a gym). Machine history is matched on `v` and `loc`; free-weight history on `v` only. `custom` holds exercises you added per slot; `choice` holds the exercise and gym picked in Swap.
+`w` kg (added kg for pull-ups), `r` reps, `x` partials or rest-pause reps on the top set, `v` exercise actually done (plan, swap or your own), `d` date logged, `t` time logged (from 1.2), `loc` work or home, `rest` seconds since the previous set of the same exercise that day (from 1.5; `null` when there wasn't one within 20 s–20 min; missing on older sets, where it's worked out from `t`). Weeks are keyed by week number; `cur` is the week open now, and no week after it has sets. `skip` lists exercises skipped that week; they count as done for moving on. `blockStart` is only used to convert 1.x logs, whose weeks were keyed by their Monday; `carry` is the one-off offer to move sets back after that conversion. `loc` is `work`/`home` for machine and cable exercises and `null` for free weights (sets from 1.0–1.2 always carry a gym). Machine history is matched on `v` and `loc`; free-weight history on `v` only. `custom` holds exercises you added per slot; `choice` holds the exercise and gym picked in Swap.

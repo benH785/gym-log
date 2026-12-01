@@ -1,7 +1,7 @@
 /* Stretch/Contraction Log — app logic. All data lives on this phone (localStorage), with JSON backup/restore. */
 (function () {
 "use strict";
-const APP_VERSION = "1.5.0";
+const APP_VERSION = "1.6.0";
 const P = window.SC_PLAN;
 const { PLAN, EXT, TIER, TIER_H } = P;
 const DEFAULT_START = P.DEFAULT_START;
@@ -23,7 +23,6 @@ const pad = n => String(n).padStart(2, "0");
 const iso = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
 const parseISO = s => { const p = String(s).split("-").map(Number); return new Date(p[0], p[1] - 1, p[2]); };
 const mondayOf = d => { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() - (x.getDay() + 6) % 7); return x; };
-const addDays = (s, n) => { const d = parseISO(s); d.setDate(d.getDate() + n); return iso(d); };
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const num = v => { if (v == null) return null; const t = String(v).trim().replace(",", "."); if (t === "") return null; const n = Number(t); return isFinite(n) ? n : null; };
@@ -34,7 +33,6 @@ const fmtRest = s => Math.floor(s / 60) + ":" + pad(s % 60);
 const dayShort = s => s ? DOW[parseISO(s).getDay()] : "";
 const dateShort = s => { const d = parseISO(s); return d.getDate() + " " + MON[d.getMonth()]; };
 const todayISO = () => iso(new Date());
-const thisWeek = () => iso(mondayOf(new Date()));
 const daysSince = isoTs => isoTs ? Math.floor((Date.now() - new Date(isoTs).getTime()) / 864e5) : null;
 const isStandalone = () => (window.matchMedia && matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -46,7 +44,28 @@ const otherLoc = l => l === "work" ? "home" : "work";
 const isMachineKit = k => (k || []).some(t => t.split("|").some(x => x === "machines" || x === "cable"));
 
 /* ================= storage (this phone) ================= */
-const KEY = "sc44:data", UIKEY = "sc44:ui";
+const KEY = "sc44:data", UIKEY = "sc44:ui", V1KEY = "sc44:data-v1";
+const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+const nKeys = o => Object.keys(o).map(Number).filter(n => isFinite(n));
+const deloadNo = n => n === 6 || n === 12;
+// Is "slotId_i" a set that week n asks for? (Deloads ask for the top set only.)
+function fitsWeek(key, n){
+  const cut = key.lastIndexOf("_"), slot = SLOT[key.slice(0, cut)], i = Number(key.slice(cut + 1));
+  return !!slot && i >= 0 && i < (deloadNo(n) ? 1 : slot.w.length);
+}
+// 1.0–1.5 filed sets under the Monday of the calendar week. From 1.6 a week is numbered and runs until
+// every set in it is logged, so each old calendar week becomes the week number it showed at the time.
+function migrateWeeks(old, blockStart){
+  const start = mondayOf(parseISO(blockStart || DEFAULT_START)), out = {};
+  Object.keys(old || {}).forEach(k => {
+    const w = old[k]; if (!w || typeof w !== "object") return;
+    const n = isoRe.test(k) ? Math.round((mondayOf(parseISO(k)) - start) / 864e5 / 7) + 1 : Number(k);
+    if (!isFinite(n)) return;
+    const sets = Object.assign((out[n] && out[n].sets) || {}, w.sets || {});
+    out[n] = Object.assign({}, w, { sets });
+  });
+  return out;
+}
 function normalise(d){
   if (!d || typeof d !== "object") d = {};
   const settings = Object.assign({ blockStart: DEFAULT_START }, d.settings || {});
@@ -63,22 +82,41 @@ function normalise(d){
     delete settings.defaults;
   }
   delete settings.homeKit;
-  return {
-    v: 1,
-    weeks: (d.weeks && typeof d.weeks === "object") ? d.weeks : {},
-    settings,
-    lastBackup: d.lastBackup || null
-  };
+  const rawWeeks = (d.weeks && typeof d.weeks === "object") ? d.weeks : {};
+  const fromV1 = d.v !== 2;
+  const weeks = fromV1 ? migrateWeeks(rawWeeks, settings.blockStart) : rawWeeks;
+  Object.keys(weeks).forEach(k => {
+    const w = weeks[k]; if (!w || typeof w !== "object") { delete weeks[k]; return; }
+    w.sets = (w.sets && typeof w.sets === "object") ? w.sets : {};
+    if (w.skip != null && (typeof w.skip !== "object" || !Object.keys(w.skip).length)) delete w.skip;
+  });
+  const logged = nKeys(weeks).filter(n => Object.keys(weeks[n].sets).length || weeks[n].skip);
+  let cur = Number(d.cur);
+  // Carry on from the latest week with anything logged, never behind it.
+  if (!isFinite(cur) || cur < 1) cur = logged.length ? Math.max(1, Math.max.apply(null, logged)) : 1;
+  if (logged.length) cur = Math.max(cur, Math.max.apply(null, logged));
+  if (fromV1 && logged.length && !settings.carry) {
+    // If the week before has gaps that sets in this one would fill, the calendar probably cut it short: offer to move them back.
+    const prev = weeks[cur - 1];
+    if (prev && Object.keys(weeks[cur] ? weeks[cur].sets : {}).some(k => fitsWeek(k, cur - 1) && !prev.sets[k])) settings.carry = { from: cur, into: cur - 1 };
+  }
+  return { v: 2, cur, weeks, settings, lastBackup: d.lastBackup || null };
 }
-function loadData(){ try { return normalise(JSON.parse(localStorage.getItem(KEY))); } catch (e) { return normalise(null); } }
+function loadData(){
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
+  // keep an untouched copy of a 1.x log before it's converted, in case anything needs recovering
+  try { if (raw && raw.v !== 2 && raw.weeks && Object.keys(raw.weeks).length && !localStorage.getItem(V1KEY)) localStorage.setItem(V1KEY, JSON.stringify(raw)); } catch (e) {}
+  return normalise(raw);
+}
 let D = loadData();
 function save(){
   try { localStorage.setItem(KEY, JSON.stringify(D)); }
   catch (e) { toast("Couldn't save on this phone. Export a backup from Settings now."); }
 }
-const UI = Object.assign({ tab: "week", show: "all", budget: 0, range: "all", collapsed: {}, installHidden: false, keepFiled: {} },
+const UI = Object.assign({ tab: "week", show: "all", budget: 0, range: "all", collapsed: {}, installHidden: false },
   (() => { try { return JSON.parse(localStorage.getItem(UIKEY)) || {}; } catch (e) { return {}; } })());
-["loc", "exLoc", "lastGym", "variant"].forEach(k => delete UI[k]); // gym switches from 1.1–1.2
+["loc", "exLoc", "lastGym", "variant", "keepFiled"].forEach(k => delete UI[k]); // gym switches from 1.1–1.2; calendar-week fixes from 1.4–1.5
 const saveUI = () => { try { localStorage.setItem(UIKEY, JSON.stringify(UI)); } catch (e) {} };
 saveUI();
 save();
@@ -88,21 +126,43 @@ function askPersist(){
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
 }
 
-const S = { week: thisWeek(), drafts: {}, nav: false }; // nav: you moved to another week on purpose
+const S = { week: D.cur, drafts: {}, nav: false }; // week: the one on screen; nav: you moved to another week on purpose
 let HIST = {}, PICK = {};
 
 /* ================= derived ================= */
-const weekNo = wk => Math.round((parseISO(wk) - mondayOf(parseISO(D.settings.blockStart || DEFAULT_START))) / 864e5 / 7) + 1;
-const isDeload = wk => { const n = weekNo(wk); return n === 6 || n === 12; };
-const target = slot => isDeload(S.week) ? 1 : slot.w.length;
+// Weeks are numbered (week 1 = first week of the block). The list stays until every exercise in it is logged
+// or skipped, however many days that takes; then a fresh week starts straight away.
+const isDeload = wk => deloadNo(wk);
+const target = (slot, wk) => isDeload(wk == null ? S.week : wk) ? 1 : slot.w.length;
 const setsOf = wk => (D.weeks[wk] && D.weeks[wk].sets) || {};
-function doneCount(slot, sets){
-  let c = 0; const t = target(slot);
+const skipsOf = wk => (D.weeks[wk] && D.weeks[wk].skip) || {};
+const isSkipped = (slot, wk) => !!skipsOf(wk == null ? S.week : wk)[slot.id];
+function doneCount(slot, sets, wk){
+  let c = 0; const t = target(slot, wk);
   for (let i = 0; i < t; i++) if (sets[slot.id + "_" + i]) c++;
   return c;
 }
-const remaining = (slot, sets) => target(slot) - doneCount(slot, sets);
+// sets still wanted: none once the exercise is skipped
+const remaining = (slot, sets, wk) => isSkipped(slot, wk) ? 0 : target(slot, wk) - doneCount(slot, sets, wk);
+// sets passed over by skipping
+const skippedCount = (slot, sets, wk) => isSkipped(slot, wk) ? target(slot, wk) - doneCount(slot, sets, wk) : 0;
 const slotSecs = (slot, sets) => remaining(slot, sets) * (WORK_S + slot.rest);
+// Sets still to log in week wk, per session: [{ sess, left }]
+function leftIn(wk){
+  const sets = setsOf(wk);
+  return PLAN.map(sess => ({ sess, left: sess.slots.reduce((a, s) => a + remaining(s, sets, wk), 0) })).filter(x => x.left > 0);
+}
+const leftCount = wk => leftIn(wk).reduce((a, x) => a + x.left, 0);
+const isComplete = wk => leftCount(wk) === 0;
+const leftList = wk => leftIn(wk).map(x => x.left + " in " + x.sess.name).join(", ");
+const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+// first and last day anything was logged in week wk
+function spanOf(wk){
+  let a = null, b = null;
+  Object.values(setsOf(wk)).forEach(e => { if (e && e.d) { if (!a || e.d < a) a = e.d; if (!b || e.d > b) b = e.d; } });
+  return { first: a, last: b };
+}
+const daysBetween = (a, b) => Math.round((parseISO(b) - parseISO(a)) / 864e5);
 
 // Exercises available for a slot: the plan's, its built-in swaps, then your own.
 function variantsFor(slot){
@@ -126,7 +186,7 @@ function latestLog(slot){
     const sets = setsOf(wk);
     for (let i = 0; i < slot.w.length; i++) {
       const e = sets[slot.id + "_" + i];
-      if (e && e.v && (!best || (e.d || wk) + (e.t || "") > (best.d || "") + (best.t || ""))) best = e;
+      if (e && e.v && (!best || (e.d || "") + (e.t || "") > (best.d || "") + (best.t || ""))) best = e;
     }
   });
   return best;
@@ -142,7 +202,7 @@ function chosen(slot){
 
 function buildHist(){
   HIST = {}; PICK = {};
-  Object.keys(D.weeks).sort().reverse().forEach(wk => {
+  nKeys(D.weeks).sort((a, b) => b - a).forEach(wk => {
     const sets = setsOf(wk), dl = isDeload(wk);
     Object.keys(sets).sort().forEach(k => {
       const e = sets[k]; if (!e || !e.v) return;
@@ -236,7 +296,9 @@ function exHTML(slot, sets){
         '<option value="__add__">+ Add your own…</option>' +
         '</select></span>' +
       (notes.length ? '<button type="button" class="mini" data-notes="' + slot.id + '" aria-expanded="false" aria-controls="n-' + slot.id + '">Notes</button>' : '') +
+      '<button type="button" class="mini skipb" data-skip="' + slot.id + '">Skip</button>' +
     '</div>' +
+    '<p class="skipnote">Skipped this week.</p>' +
     (notes.length ? '<div class="notes" id="n-' + slot.id + '" hidden>' + notes.map(n => '<p>' + esc(n) + '</p>').join("") + '</div>' : '') +
     '<div class="last"></div>' +
     '<div class="sets">' + rows + '</div></article>';
@@ -289,7 +351,8 @@ function sessionsHTML(sets){
         '<span class="sess-meta"><b data-scount="' + sess.id + '"></b><span data-stime="' + sess.id + '"></span></span>' + ICON_CHEV +
       '</button>' +
       '<div class="stack"' + (open ? "" : " hidden") + '>' +
-        (slots.length ? groupCards(slots, sets) : '<p class="empty">Every set in this session is logged.</p>') +
+        (slots.length ? groupCards(slots, sets) : '<p class="empty">Nothing left in this session.</p>') +
+        '<button type="button" class="linkb sskip" data-skipsess="' + sess.id + '">Skip the rest of ' + esc(sess.name) + '</button>' +
       '</div></section>';
   }).join("");
 }
@@ -325,7 +388,7 @@ function nextUpHTML(sets){
     }
     html += '<div class="unit' + (over ? " over" : "") + '">' + groupCards(u.slots, sets, label) + '</div>';
   });
-  if (!units.length) html += '<p class="empty">Every set this week is logged.</p>';
+  if (!units.length) html += '<p class="empty">Nothing left this week.</p>';
   return html;
 }
 
@@ -335,8 +398,7 @@ function settingsHTML(){
   return myExHTML() +
     '<section class="sec"><h2>Gyms</h2><p>Machine and cable exercises appear twice in each <b>Swap</b> list, once for Work and once for Home, because their weight stacks are calibrated differently. Each version keeps its own weights and progress.</p>' +
       '<p>Free-weight exercises appear once and share their history between gyms. Whatever you pick in Swap stays picked until you change it.</p></section>' +
-    '<section class="sec"><h2>Block</h2><p>Week 1 starts on this Monday. Deloads fall in weeks 6 and 12.</p>' +
-      '<label class="datef" for="blockStart">Week 1 begins <input type="date" id="blockStart" value="' + esc(D.settings.blockStart || DEFAULT_START) + '"></label></section>' +
+    weeksSecHTML() +
     '<section class="sec"><h2>Backup</h2><p>Your log is stored on this phone only. Export a backup now and then and keep it in iCloud Drive or Files.</p>' +
       '<dl class="kv"><dt>Sets logged</dt><dd>' + n + '</dd><dt>Last backup</dt><dd>' + (bk == null ? "Never" : bk === 0 ? "Today" : bk + (bk === 1 ? " day ago" : " days ago")) + '</dd></dl>' +
       '<div class="btns" style="margin-top:14px"><button type="button" class="btn primary" id="exportBtn">Export backup</button><button type="button" class="btn" id="restoreBtn">Restore from file</button></div></section>' +
@@ -344,6 +406,27 @@ function settingsHTML(){
       ? '<p>Running from your home screen. It works offline; updates arrive the next time you open it with a connection.</p>'
       : '<ol class="steps"><li>Open this page in Safari.</li><li>Tap the Share button.</li><li>Choose <b>Add to Home Screen</b>, then <b>Add</b>.</li></ol>') + '</section>' +
     '<section class="sec"><h2>About</h2><dl class="kv"><dt>Programme</dt><dd>Stretch/Contraction v' + esc(P.version) + '</dd><dt>App</dt><dd>' + APP_VERSION + '</dd></dl></section>';
+}
+
+function weeksSecHTML(){
+  const cur = D.cur, left = leftCount(cur), sp = spanOf(cur);
+  const past = nKeys(D.weeks).filter(n => n < cur).sort((a, b) => b - a);
+  const row = n => {
+    const sets = setsOf(n), all = PLAN.flatMap(x => x.slots);
+    const logged = all.reduce((a, s) => a + doneCount(s, sets, n), 0), sk = all.reduce((a, s) => a + skippedCount(s, sets, n), 0);
+    const tot = all.reduce((a, s) => a + target(s, n), 0), miss = tot - logged - sk;
+    return '<div class="myx-r"><span>Week ' + n + (isDeload(n) ? ' (deload)' : '') + ' <small>' + esc(weekDates(n)) + ' · ' + logged + ' logged' +
+      (sk ? ', ' + sk + ' skipped' : '') + (miss > 0 ? ', ' + miss + ' not done' : '') + '</small></span>' +
+      '<button type="button" class="linkb" data-viewwk="' + n + '">' + (S.week === n ? 'Showing' : 'View') + '</button></div>';
+  };
+  return '<section class="sec"><h2>Weeks</h2><p>The list stays until every exercise is logged or skipped, however many days that takes. Then a fresh list starts. ' +
+      'To leave something out on purpose, tap <b>Skip</b> on the exercise, or skip the rest of a session at the bottom of it. Deloads are weeks 6 and 12.</p>' +
+    '<dl class="kv"><dt>This week</dt><dd>Week ' + cur + ' of 12' + (isDeload(cur) ? " (deload)" : isDeload(cur + 1) ? " (deload next)" : "") + '</dd>' +
+      '<dt>Started</dt><dd>' + (sp.first ? fmtDay(sp.first) + " (day " + (daysBetween(sp.first, todayISO()) + 1) + ")" : "Not yet") + '</dd>' +
+      '<dt>Left</dt><dd>' + (left ? esc(plural(left, "set") + ": " + leftList(cur)) : "Nothing") + '</dd></dl>' +
+    (left ? '<div class="btns" style="margin-top:14px"><button type="button" class="btn" data-skipall>Skip everything left</button></div>' : '') +
+    (past.length ? '<h3 class="sub">Previous weeks</h3><p>Open one to check or correct what you logged.</p>' + past.map(row).join("") : '') +
+    (S.week !== cur ? '<div class="btns" style="margin-top:12px"><button type="button" class="btn" id="thisWk">Back to this week</button></div>' : '') + '</section>';
 }
 
 function myExHTML(){
@@ -366,10 +449,10 @@ const ORDER = {}; PLAN.forEach(sess => sess.slots.forEach(s => { ORDER[s.id] = O
 const setLabel = (slot, i) => EXT[slot.ext].flat ? "Set " + (i + 1) : (i === 0 ? "Top" : "B" + i);
 const wLabel = (slot, w) => slot.bw ? "bodyweight" : w == null ? "no weight" : slot.added ? "+" + fmtW(w) + " kg added" : fmtW(w) + " kg";
 function timedSets(range){
-  const lo = range === "week" ? S.week : range === "4" ? addDays(S.week, -21) : "";
-  const hi = range === "all" ? "9999" : S.week;
+  const lo = range === "week" ? S.week : range === "4" ? S.week - 3 : -Infinity;
+  const hi = range === "all" ? Infinity : S.week;
   const out = [];
-  Object.keys(D.weeks).forEach(wk => {
+  nKeys(D.weeks).forEach(wk => {
     if (wk < lo || wk > hi) return;
     const sets = setsOf(wk), dl = isDeload(wk);
     Object.keys(sets).forEach(k => {
@@ -444,8 +527,8 @@ function scatterSVG(id, pts, f){
 }
 function insightsHTML(){
   INS = {};
-  const range = UI.range, cur = S.week === thisWeek();
-  let html = '<div class="controls">' + segHTML("range", [["week", cur ? "This week" : "Week " + weekNo(S.week)], ["4", "4 weeks"], ["all", "All"]]) + '</div>';
+  const range = UI.range;
+  let html = '<div class="controls">' + segHTML("range", [["week", S.week === D.cur ? "This week" : "Week " + S.week], ["4", "4 weeks"], ["all", "All"]]) + '</div>';
   const list = timedSets(range);
   if (!list.length) return html + '<section class="sec"><h2>Rest</h2><p>No timed rests ' + (range === "all" ? "yet" : "in this range") +
     '. Every set you tick records the time since your last set of that exercise, so this fills in as you train.</p></section>';
@@ -528,62 +611,141 @@ function showTip(hit){
   tip.style.left = x + "px"; tip.style.top = y + "px";
 }
 
-// Sets saved under an earlier week than the day they were ticked (the app stayed on last week after a weekend).
-function misfiled(){
-  const keep = UI.keepFiled || {}, out = [];
-  Object.keys(D.weeks).forEach(wk => {
-    const sets = setsOf(wk);
-    Object.keys(sets).forEach(k => {
-      const e = sets[k]; if (!e || !e.d) return;
-      const real = iso(mondayOf(parseISO(e.d)));
-      if (real > wk && !keep[wk + "|" + k]) out.push({ wk, k, real });
-    });
-  });
-  return out;
+/* ================= moving between weeks ================= */
+const fmtDay = s => dayShort(s) + " " + dateShort(s);
+function weekDates(wk){
+  const sp = spanOf(wk);
+  if (!sp.first) return "nothing logged";
+  return sp.first === sp.last ? fmtDay(sp.first) : dateShort(sp.first) + " – " + dateShort(sp.last);
 }
-function moveMisfiled(){
-  let moved = 0, clash = 0;
-  UI.keepFiled = UI.keepFiled || {};
-  misfiled().forEach(m => {
-    const e = D.weeks[m.wk].sets[m.k];
-    D.weeks[m.real] = D.weeks[m.real] || { sets: {} };
-    if (D.weeks[m.real].sets[m.k]) { clash++; UI.keepFiled[m.wk + "|" + m.k] = 1; return; } // that set is already logged there
-    D.weeks[m.real].sets[m.k] = e;
-    delete D.weeks[m.wk].sets[m.k];
-    if (!Object.keys(D.weeks[m.wk].sets).length) delete D.weeks[m.wk];
-    moved++;
-  });
-  save(); saveUI();
-  S.week = thisWeek(); S.nav = false; render(); window.scrollTo(0, 0);
-  toast("Moved " + moved + " set" + (moved === 1 ? "" : "s") + (clash ? ". " + clash + " stayed put: that set was already logged in its own week." : ""));
+function weekEntry(wk){ return (D.weeks[wk] = D.weeks[wk] || { sets: {} }); }
+function tidyWeek(wk){
+  const w = D.weeks[wk]; if (!w) return;
+  if (w.skip && !Object.keys(w.skip).length) delete w.skip;
+  if (!Object.keys(w.sets).length && !w.skip) delete D.weeks[wk];
 }
-function keepMisfiled(){
-  UI.keepFiled = UI.keepFiled || {};
-  misfiled().forEach(m => { UI.keepFiled[m.wk + "|" + m.k] = 1; });
-  saveUI(); render();
+// Close the current week and start a fresh list.
+function startWeek(){ D.cur += 1; delete D.settings.carry; save(); }
+// Safety net for a finished week found on opening (e.g. after a restore): move on without fuss.
+function advanceIfDone(){
+  if (!isComplete(D.cur)) return false;
+  startWeek();
+  return true;
 }
-const weekRange = wk => {
-  const a = parseISO(wk), b = parseISO(addDays(wk, 6));
-  return a.getMonth() === b.getMonth() ? a.getDate() + "–" + b.getDate() + " " + MON[b.getMonth()]
-    : a.getDate() + " " + MON[a.getMonth()] + " – " + b.getDate() + " " + MON[b.getMonth()];
-};
+
+/* one-step undo for skips and for the automatic move to a fresh list */
+let undoSnap = null;
+const snapshot = () => JSON.stringify(D);
+function offerUndo(snap, msg){
+  undoSnap = snap;
+  toast(msg, { label: "Undo", fn: () => {
+    if (undoSnap !== snap) return;
+    undoSnap = null;
+    D = normalise(JSON.parse(snap)); save();
+    if (S.week > D.cur) S.week = D.cur;
+    if (!S.nav) S.week = D.cur;
+    render();
+    toast("Undone");
+  } });
+}
+// After anything that can finish the current week: if it did, start the fresh list now.
+function afterChange(snap, msg){
+  if (S.week === D.cur && isComplete(D.cur)) {
+    const done = D.cur;
+    startWeek();
+    S.week = D.cur; S.nav = false;
+    render(); window.scrollTo(0, 0);
+    offerUndo(snap, "Week " + done + " complete. Fresh list started" + (isDeload(D.cur) ? " (deload week)." : "."));
+    return true;
+  }
+  if (msg) offerUndo(snap, msg);
+  return false;
+}
+
+/* skipping on purpose */
+function setSkip(wk, ids, on){
+  const w = weekEntry(wk); w.skip = w.skip || {};
+  ids.forEach(id => { if (on) w.skip[id] = true; else delete w.skip[id]; });
+  tidyWeek(wk); save();
+}
+function skipSlot(id){
+  const slot = SLOT[id]; if (!slot) return;
+  const snap = snapshot(), on = !isSkipped(slot);
+  if (on && remaining(slot, setsOf(S.week)) === 0) return;
+  setSkip(S.week, [id], on);
+  if (afterChange(snap)) return;
+  render();
+  if (on) offerUndo(snap, "Skipped " + chosen(slot).v + " this week.");
+}
+function skipSession(sid){
+  const sess = PLAN.find(x => x.id === sid); if (!sess) return;
+  const sets = setsOf(S.week), ids = sess.slots.filter(s => remaining(s, sets) > 0).map(s => s.id);
+  if (!ids.length) return;
+  const snap = snapshot();
+  setSkip(S.week, ids, true);
+  if (afterChange(snap)) return;
+  render();
+  offerUndo(snap, "Skipped " + plural(ids.length, "exercise") + " in " + sess.name + ".");
+}
+function skipAll(){
+  const left = leftCount(D.cur); if (!left) return;
+  if (!window.confirm("Skip everything left this week and start a fresh list?\n\n" + plural(left, "set") + " still to do: " + leftList(D.cur) + ".")) return;
+  const snap = snapshot(), sets = setsOf(D.cur);
+  setSkip(D.cur, PLAN.flatMap(sess => sess.slots).filter(s => remaining(s, sets, D.cur) > 0).map(s => s.id), true);
+  S.week = D.cur; S.nav = false;
+  if (UI.tab === "settings") { UI.tab = "week"; saveUI(); }
+  afterChange(snap);
+}
+function viewWeek(n){
+  S.week = n; S.nav = n !== D.cur;
+  UI.tab = "week"; saveUI();
+  render(); window.scrollTo(0, 0);
+}
+
+// 1.5 and earlier moved to a new week every Monday. On updating, if last week wasn't finished and this week's
+// sets would fill its gaps, offer once to move them back so the unfinished week can be completed.
+function carryInfo(){
+  const c = D.settings.carry; if (!c) return null;
+  const from = D.weeks[c.from], into = D.weeks[c.into];
+  if (c.from !== D.cur || !from || !into) return null;
+  const all = Object.keys(from.sets), keys = all.filter(k => fitsWeek(k, c.into) && !into.sets[k]);
+  if (!keys.length) return null;
+  const names = Array.from(new Set(keys.map(k => SESS_OF[slotOfKey(k)].name)));
+  return { c, keys, stay: all.length - keys.length, names };
+}
+function acceptCarry(){
+  const ci = carryInfo(); if (!ci) return;
+  const snap = snapshot();
+  const from = D.weeks[ci.c.from], into = D.weeks[ci.c.into];
+  ci.keys.forEach(k => { into.sets[k] = from.sets[k]; delete from.sets[k]; });
+  if (!Object.keys(from.sets).length) { delete D.weeks[ci.c.from]; D.cur = ci.c.into; }
+  delete D.settings.carry;
+  save(); S.week = D.cur; S.nav = false;
+  if (afterChange(snap)) return;
+  render(); window.scrollTo(0, 0);
+  offerUndo(snap, "Moved " + plural(ci.keys.length, "set") + " back" + (ci.stay ? ". " + plural(ci.stay, "set") + " already done last week stayed in this week." : "."));
+}
+function keepCarry(){ delete D.settings.carry; save(); render(); }
+// Which banners apply to the week on screen; a change after a tick means redraw them.
+const bannerState = () => S.week === D.cur ? (carryInfo() ? "k" : "") : "";
 
 function bannersHTML(){
   let html = "";
-  const cur = thisWeek();
-  if (S.week !== cur) html += '<div class="banner warn"><span><b>' + (S.week < cur ? "This is a past week." : "This is a future week.") +
-    '</b> Sets you tick here are saved to ' + weekRange(S.week) + '.</span><button type="button" class="linkb" id="thisWk2">Go to this week</button></div>';
-  const mf = misfiled();
-  if (mf.length) {
-    const from = Array.from(new Set(mf.map(m => m.wk))), to = Array.from(new Set(mf.map(m => m.real)));
-    html += '<div class="banner warn col"><span><b>' + mf.length + ' set' + (mf.length === 1 ? " was" : "s were") + ' saved to the wrong week.</b> ' +
-      (mf.length === 1 ? "It was" : "They were") + ' ticked during ' + to.map(weekRange).join(", ") + ' but saved under ' + from.map(weekRange).join(", ") +
-      ', because the app was still showing that week.</span><span class="bbtns"><button type="button" class="btn primary" data-movefiled>Move to the right week</button>' +
-      '<button type="button" class="btn" data-keepfiled>Leave them</button></span></div>';
+  const cur = D.cur, wk = S.week;
+  if (wk < cur) html += '<div class="banner warn"><span><b>You\'re looking at week ' + wk + ' (' + esc(weekDates(wk)) + ').</b> Changes here are saved to that week.' +
+    '</span><button type="button" class="linkb" id="thisWk2">Back to this week</button></div>';
+  const ci = wk === cur ? carryInfo() : null;
+  if (ci) {
+    const into = ci.c.into, left = leftCount(into), since = spanOf(cur).first;
+    html += '<div class="banner warn col"><span><b>Last week\'s list wasn\'t finished when Monday reset it.</b> It still has ' + plural(left, "set") + ' to do. ' +
+      'The ' + plural(ci.keys.length, "set") + ' you\'ve logged' + (since ? ' since ' + esc(fmtDay(since)) : '') + ' (' + esc(ci.names.join(", ")) + ') fill ' + (ci.keys.length === 1 ? "a gap" : "gaps") + ' in it. ' +
+      'Move ' + (ci.keys.length === 1 ? "it" : "them") + ' back and finish that list first?' +
+      (ci.stay ? ' ' + plural(ci.stay, "set") + ' already done last week would stay here.' : '') +
+      '</span><span class="bbtns"><button type="button" class="btn primary" data-carry>Move ' + (ci.keys.length === 1 ? "it" : "them") + ' back</button>' +
+      '<button type="button" class="btn" data-keepcarry>Leave as they are</button></span></div>';
   }
-  const n = weekNo(S.week);
-  if (isDeload(S.week)) html += '<div class="banner"><span><b>Deload week.</b> One top set per exercise at ~65% of your normal load, stopping 3 reps short. Weights below are already scaled.</span></div>';
-  else if (n < 1) html += '<div class="banner info"><span>This week is before the block starts (' + dateShort(D.settings.blockStart || DEFAULT_START) + ').</span><button type="button" class="linkb" data-tab="settings">Change</button></div>';
+  if (isDeload(wk)) html += '<div class="banner"><span><b>Deload week.</b> One top set per exercise at ~65% of your normal load, stopping 3 reps short. Weights below are already scaled.</span></div>';
+  else if (wk < 1) html += '<div class="banner info"><span>This week is from before the block started.</span></div>';
   const bk = daysSince(D.lastBackup), logged = totalLogged();
   if (logged >= 30 && (bk == null || bk >= 14)) html += '<div class="banner"><span>' + (bk == null ? "You haven't backed up your log yet." : "Last backup was " + bk + " days ago.") + '</span><button type="button" class="linkb" data-tab="settings">Back up</button></div>';
   if (!isStandalone() && isIOS() && !UI.installHidden) html += '<div class="banner info"><span>Install it: tap Share, then <b>Add to Home Screen</b>.</span><button type="button" class="linkb" id="hideInstall">Hide</button></div>';
@@ -648,18 +810,27 @@ function refresh(){
     });
   });
   document.querySelectorAll(".ex[data-slot]").forEach(ex => {
-    const slot = SLOT[ex.dataset.slot];
-    ex.classList.toggle("complete", remaining(slot, sets) === 0);
+    const slot = SLOT[ex.dataset.slot], sk = isSkipped(slot), left = remaining(slot, sets);
+    ex.classList.toggle("complete", left === 0 && !sk);
+    ex.classList.toggle("skipped", sk);
+    const b = ex.querySelector(".skipb");
+    b.textContent = sk ? "Unskip" : "Skip";
+    b.setAttribute("aria-label", (sk ? "Unskip " : "Skip ") + chosen(slot).v + " this week");
+    b.hidden = !sk && left === 0;
+    ex.querySelector(".skipnote").textContent = sk ? "Skipped this week" + (doneCount(slot, sets) ? " after " + plural(doneCount(slot, sets), "set") + "." : ".") : "";
     ex.querySelector(".last").innerHTML = lastHTML(slot, chosen(slot));
   });
   PLAN.forEach(sess => {
     const b = document.querySelector('[data-scount="' + sess.id + '"]'); if (!b) return;
     const tot = sess.slots.reduce((a, s) => a + target(s), 0);
-    const dn = sess.slots.reduce((a, s) => a + doneCount(s, sets), 0);
+    const left = sess.slots.reduce((a, s) => a + remaining(s, sets), 0), dn = tot - left;
+    const sk = sess.slots.reduce((a, s) => a + skippedCount(s, sets), 0);
     const secs = sess.slots.reduce((a, s) => a + slotSecs(s, sets), 0);
     b.textContent = dn + " / " + tot;
-    document.querySelector('[data-stime="' + sess.id + '"]').textContent = dn >= tot ? "Done" : "≈ " + fmtMin(secs) + " left";
-    b.closest(".sess").classList.toggle("full", dn >= tot);
+    document.querySelector('[data-stime="' + sess.id + '"]').textContent = (left ? "≈ " + fmtMin(secs) + " left" : "Done") + (sk ? " · " + sk + " skipped" : "");
+    const box = b.closest(".sess");
+    box.classList.toggle("full", !left);
+    const ss = box.querySelector(".sskip"); if (ss) ss.hidden = !left;
   });
   renderHeader(sets);
 }
@@ -667,7 +838,7 @@ function refresh(){
 function lastHTML(slot, o){
   const ext = EXT[slot.ext];
   const fmt = x => ((slot.bw || x.w == null) ? "" : fmtW(x.w) + (slot.added ? " kg added × " : " kg × ")) + x.r + " reps" +
-    (x.x ? " " + (ext.label || "+") + x.x : "") + " · " + dateShort(x.d || x.wk);
+    (x.x ? " " + (ext.label || "+") + x.x : "") + (x.d ? " · " + dateShort(x.d) : " · week " + x.wk);
   const hint = e => {
     if (isDeload(S.week)) return "";
     if (e.r >= slot.hi) return ' <span class="hint up">Top of range: add load</span>';
@@ -680,34 +851,35 @@ function lastHTML(slot, o){
   const e = lastTop(o.v, here), x = lastTop(o.v, there);
   let s = e ? esc(lead + " at " + LOCL[here] + ": " + fmt(e)) + hint(e) : "";
   // the other gym's numbers, for reference only (different calibration), when they're newer or all there is
-  if (x && (!e || (x.d || x.wk) > (e.d || e.wk))) s += (s ? "<br>" : "") + '<span class="other">' + esc("At " + LOCL[there] + ": " + fmt(x)) + '</span>';
+  if (x && (!e || x.wk > e.wk || (x.wk === e.wk && (x.d || "") > (e.d || "")))) s +=(s ? "<br>" : "") + '<span class="other">' + esc("At " + LOCL[there] + ": " + fmt(x)) + '</span>';
   return s;
 }
 
 function renderHeader(sets){
   sets = sets || setsOf(S.week);
-  const n = weekNo(S.week);
-  $("#wkN").innerHTML = (n < 1 ? "Before block" : n > 12 ? "Week " + n + " · block done" : "Week " + n + " of 12") + (isDeload(S.week) ? ' <span class="badge">Deload</span>' : "");
-  $("#wkD").textContent = weekRange(S.week);
-  $("#thisWk").hidden = S.week === thisWeek();
-  let tot = 0, dn = 0, secs = 0, today = 0;
+  const n = S.week;
+  let tot = 0, dn = 0, secs = 0, today = 0, sk = 0;
   const td = todayISO();
   $("#bar").innerHTML = PLAN.map(sess => {
     const t = sess.slots.reduce((acc, s) => acc + target(s), 0);
-    const d = sess.slots.reduce((acc, s) => acc + doneCount(s, sets), 0);
+    const d = t - sess.slots.reduce((acc, s) => acc + remaining(s, sets), 0);
     tot += t; dn += d; secs += sess.slots.reduce((acc, s) => acc + slotSecs(s, sets), 0);
+    sk += sess.slots.reduce((acc, s) => acc + skippedCount(s, sets), 0);
     return '<div class="bseg' + (d >= t ? " full" : "") + '" style="--n:' + t + '"><div class="btrack"><i style="--p:' + (t ? Math.round(d / t * 100) : 0) + '%"></i></div><span>' + sess.short + '</span></div>';
   }).join("");
   for (const k in sets) if (sets[k] && sets[k].d === td) today++;
   $("#setsDone").textContent = dn + " / " + tot;
-  $("#timeLeft").textContent = (dn >= tot ? "Week complete" : "≈ " + fmtMin(secs) + " left") + (today ? " · " + today + " today" : "");
+  $("#deloadTag").hidden = !isDeload(n);
+  $("#timeLeft").textContent = (n < D.cur ? "Week " + n + " · " + (dn >= tot ? "done" : plural(tot - dn, "set") + " not done") :
+      dn >= tot ? "All done" : "≈ " + fmtMin(secs) + " left") +
+    (sk ? " · " + sk + " skipped" : "") + (today && n === D.cur ? " · " + today + " today" : "");
 }
 
 /* ================= writing ================= */
 function putSet(wk, key, val){
   D.weeks[wk] = D.weeks[wk] || { sets: {} };
   if (val) D.weeks[wk].sets[key] = val; else delete D.weeks[wk].sets[key];
-  if (!Object.keys(D.weeks[wk].sets).length) delete D.weeks[wk];
+  tidyWeek(wk);
   save(); askPersist();
 }
 
@@ -715,7 +887,7 @@ function putSet(wk, key, val){
 function onTick(key){
   const row = document.querySelector('.set[data-key="' + key + '"]'); if (!row) return;
   const slot = SLOT[row.dataset.slot];
-  const sets = setsOf(S.week), log = sets[key];
+  const sets = setsOf(S.week), log = sets[key], before = bannerState(), snap = snapshot();
   const inp = f => row.querySelector('input[data-f="' + f + '"]');
   if (log) {
     ["w", "r", "x"].forEach(f => { const el = inp(f); if (el) S.drafts[S.week + "|" + el.id] = log[f] == null ? "" : fmtW(log[f]); });
@@ -736,7 +908,9 @@ function onTick(key){
     startRest(slot);
     keepAwake();
   }
-  refresh();
+  if (!log && afterChange(snap)) return; // that was the last thing left: fresh list
+  if (bannerState() === before) { refresh(); return; }
+  safeRender();
 }
 function onEditDone(inputEl){
   const row = inputEl.closest(".set"); if (!row || !row.classList.contains("done")) return;
@@ -879,11 +1053,13 @@ async function keepAwake(){
 }
 
 let toastT = null;
-function toast(msg){
+let toastFn = null;
+function toast(msg, act){
   const t = $("#toast");
-  t.innerHTML = '<span>' + esc(msg) + '</span>';
+  t.innerHTML = '<span>' + esc(msg) + '</span>' + (act ? '<button type="button" class="toast-act" id="toastAct">' + esc(act.label) + '</button>' : '');
+  toastFn = act ? act.fn : null;
   t.hidden = false;
-  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 3500);
+  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; toastFn = null; }, act ? 7000 : 3500);
 }
 
 /* your own exercises */
@@ -937,7 +1113,7 @@ function removeCustom(slotId, ix){
 /* backup */
 async function exportData(){
   const stamp = new Date().toISOString();
-  const json = JSON.stringify({ app: "stretch-contraction-log", format: 1, exportedAt: stamp, data: D });
+  const json = JSON.stringify({ app: "stretch-contraction-log", format: 2, exportedAt: stamp, data: D });
   const name = "gym-log-backup-" + todayISO() + ".json";
   let shared = false;
   try {
@@ -966,7 +1142,9 @@ function restoreFrom(file){
     const incoming = normalise(obj.data);
     const count = Object.values(incoming.weeks).reduce((a, w) => a + Object.keys((w && w.sets) || {}).length, 0);
     if (!window.confirm("Replace the log on this phone (" + totalLogged() + " sets) with this backup (" + count + " sets, " + (obj.exportedAt || "").slice(0, 10) + ")?")) return;
-    D = incoming; save(); render();
+    D = incoming; save();
+    advanceIfDone();
+    S.week = D.cur; S.nav = false; S.drafts = {}; render();
     toast("Restored " + count + " sets");
   };
   rd.readAsText(file);
@@ -995,8 +1173,12 @@ document.addEventListener("click", e => {
   }
   if (t.dataset.tick) { onTick(t.dataset.tick); return; }
   if (t.dataset.tab) { closePad(true); UI.tab = t.dataset.tab; saveUI(); render(); window.scrollTo(0, 0); return; }
-  if (t.hasAttribute("data-movefiled")) { moveMisfiled(); return; }
-  if (t.hasAttribute("data-keepfiled")) { keepMisfiled(); return; }
+  if (t.hasAttribute("data-carry")) { acceptCarry(); return; }
+  if (t.hasAttribute("data-keepcarry")) { keepCarry(); return; }
+  if (t.dataset.skip) { skipSlot(t.dataset.skip); return; }
+  if (t.dataset.skipsess) { skipSession(t.dataset.skipsess); return; }
+  if (t.hasAttribute("data-skipall")) { skipAll(); return; }
+  if (t.dataset.viewwk) { viewWeek(Number(t.dataset.viewwk)); return; }
   if (t.dataset.set) {
     const p = t.dataset.set.split(":"), k = p[0], v = k === "budget" ? Number(p[1]) : p[1];
     UI[k] = v; saveUI(); render(); return;
@@ -1018,10 +1200,9 @@ document.addEventListener("click", e => {
   if (t.hasAttribute("data-addx")) { openAdd(t.dataset.addx); return; }
   if (t.dataset.rmx) { const p = t.dataset.rmx.split("|"); removeCustom(p[0], Number(p[1])); return; }
   switch (t.id) {
-    case "prevWk": S.week = addDays(S.week, -7); S.nav = S.week !== thisWeek(); render(); break;
-    case "nextWk": S.week = addDays(S.week, 7); S.nav = S.week !== thisWeek(); render(); break;
-    case "thisWk": case "thisWk2": S.week = thisWeek(); S.nav = false; render(); window.scrollTo(0, 0); break;
+    case "thisWk": case "thisWk2": S.week = D.cur; S.nav = false; if (UI.tab === "settings") { UI.tab = "week"; saveUI(); } render(); window.scrollTo(0, 0); break;
     case "hideInstall": UI.installHidden = true; saveUI(); render(); break;
+    case "toastAct": { const fn = toastFn; toastFn = null; clearTimeout(toastT); $("#toast").hidden = true; if (fn) fn(); break; }
     case "exportBtn": exportData(); break;
     case "restoreBtn": $("#restoreFile").click(); break;
     case "axCancel": closeAdd(); break;
@@ -1065,20 +1246,21 @@ main.addEventListener("change", e => {
     if (pick) pickOption(slot, pick);
     return;
   }
-  if (e.target.id === "blockStart" && e.target.value) {
-    D.settings.blockStart = iso(mondayOf(parseISO(e.target.value)));
-    e.target.value = D.settings.blockStart;
-    save(); renderHeader(); return;
-  }
 });
 
 /* coming back to the app */
-// Move to the new week unless you deliberately went to another week. iOS doesn't always report the app
-// coming back to the front, so this also runs on focus, on pageshow and every 30 seconds.
+// Open the next week if the current one was finished on an earlier day, and follow it unless you deliberately
+// went to another week. iOS doesn't always report the app coming back to the front, so this also runs on
+// focus, on pageshow and every 30 seconds.
 function checkWeek(){
-  const now = thisWeek();
-  if (S.week !== now && !S.nav) { S.week = now; safeRender(); return true; }
-  return false;
+  const opened = advanceIfDone();
+  let w = S.week;
+  if (w !== D.cur && !S.nav) w = D.cur;
+  if (w > D.cur) w = D.cur;
+  if (!opened && w === S.week) return false;
+  S.week = w; S.nav = w !== D.cur;
+  safeRender();
+  return true;
 }
 function onResume(){
   if (checkWeek()) return;
@@ -1094,7 +1276,7 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 window.addEventListener("pageshow", onResume);
 window.addEventListener("focus", onResume);
 setInterval(() => { if (document.visibilityState === "visible") onResume(); }, 30000);
-window.addEventListener("storage", e => { if (e.key === KEY) { D = loadData(); safeRender(); } });
+window.addEventListener("storage", e => { if (e.key === KEY) { D = loadData(); if (!S.nav || S.week > D.cur) S.week = D.cur; safeRender(); } });
 
 /* ================= offline + updates ================= */
 function showUpdate(){
@@ -1117,6 +1299,7 @@ if ("serviceWorker" in navigator && location.protocol !== "file:") {
 
 if (["week", "next", "insights", "settings"].indexOf(UI.tab) < 0) UI.tab = "week";
 if (["week", "4", "all"].indexOf(UI.range) < 0) UI.range = "all";
+if (advanceIfDone()) S.week = D.cur;
 render();
 window.__gymlog = { get data(){ return D; }, version: APP_VERSION }; // for testing/debugging
 })();

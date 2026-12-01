@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Stretch/Contraction Log</title>
-<meta name="description" content="Weekly logger for the Stretch/Contraction v4.4 programme.">
+<meta name="description" content="Logger for the Stretch/Contraction v4.4 programme.">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -56,18 +56,12 @@ button{cursor:pointer;-webkit-user-select:none;user-select:none}
 button:focus-visible,select:focus-visible,input[type=checkbox]:focus-visible,input[type=date]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .wrap{max-width:640px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 
-/* ---------- sticky week bar ---------- */
+/* ---------- sticky progress bar ---------- */
 .top{position:sticky;top:0;z-index:5;background:var(--surface);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top,0px)}
-.top .wrap{padding-block:10px 10px}
-.r1{display:flex;align-items:center;gap:8px}
-.navb{flex:none;width:40px;height:40px;border-radius:10px;border:1px solid var(--line);background:var(--surface);display:grid;place-items:center}
-.navb svg{width:16px;height:16px}
-.wk{flex:1;min-width:0;text-align:center}
-.wk-n{font:700 22px/1 var(--f-display);text-transform:uppercase;letter-spacing:.02em;display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap}
-.wk-d{font-size:13px;color:var(--muted);margin-top:3px;display:flex;gap:8px;align-items:center;justify-content:center}
-.badge{font:600 11px/1 var(--f-body);letter-spacing:.08em;text-transform:uppercase;padding:4px 6px;border-radius:5px;background:var(--deload-soft);color:var(--deload)}
+.top .wrap{padding-block:12px 10px}
+.badge{vertical-align:2px;font:600 11px/1 var(--f-body);letter-spacing:.08em;text-transform:uppercase;padding:4px 6px;border-radius:5px;background:var(--deload-soft);color:var(--deload)}
 .linkb{border:0;background:none;padding:0;color:var(--accent);font-weight:600;font-size:13px}
-.bar{display:flex;gap:3px;margin-top:10px}
+.bar{display:flex;gap:3px}
 .bseg{flex:var(--n) 1 0;min-width:0}
 .btrack{height:8px;background:var(--sunk);border-radius:2px;overflow:hidden}
 .btrack i{display:block;height:100%;width:var(--p);background:var(--accent);transition:width .25s}
@@ -88,6 +82,7 @@ main.wrap{padding-block:14px calc(var(--tabs-h) + env(safe-area-inset-bottom,0px
 .banner{border-radius:var(--r);padding:11px 13px;background:var(--deload-soft);font-size:14px;margin-bottom:14px;line-height:1.45;display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
 .banner b{font-weight:600}
 .banner.info{background:var(--accent-soft)}
+.banner.done{background:var(--done-soft);border:1px solid var(--done)}
 .banner .linkb{font-size:14px;flex:none}
 
 /* ---------- sessions ---------- */
@@ -157,6 +152,14 @@ main.wrap{padding-block:14px calc(var(--tabs-h) + env(safe-area-inset-bottom,0px
 .set.need .fld.r{border-color:var(--warn);box-shadow:0 0 0 2px var(--warn)}
 .set .alt{grid-column:2 / -1;font-size:11px;color:var(--muted);margin-top:-2px}
 .set .alt:empty{display:none}
+.skipnote{margin:0;font-size:13px;font-weight:600;color:var(--muted)}
+.skipnote:empty{display:none}
+.ex.skipped .set:not(.done){display:none}
+.ex.skipped .ex-title h3,.ex.skipped .meta{color:var(--muted)}
+.ex.skipped .seq{background:var(--sunk);color:var(--muted)}
+.ex.skipped .last{display:none}
+.skipb[hidden]{display:none}
+.sskip{justify-self:start;font-size:14px;padding:6px 2px}
 
 /* ---------- number pad ---------- */
 .pad{position:fixed;left:0;right:0;bottom:0;z-index:28;background:var(--surface);border-top:1px solid var(--line);box-shadow:0 -10px 28px rgb(0 0 0 / .18);padding-bottom:env(safe-area-inset-bottom,0px)}
@@ -192,6 +195,7 @@ body.pad-open main.wrap{padding-bottom:calc(340px + env(safe-area-inset-bottom,0
 /* ---------- settings ---------- */
 .sec{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:16px;margin-bottom:14px}
 .sec h2{font:700 20px/1 var(--f-display);text-transform:uppercase;letter-spacing:.03em;margin:0 0 6px}
+.sec h3.sub{font:700 16px/1 var(--f-display);text-transform:uppercase;letter-spacing:.04em;margin:18px 0 6px}
 .sec p{margin:0 0 12px;color:var(--muted);font-size:14px}
 .sec p:last-child{margin-bottom:0}
 .kit{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -286,17 +290,9 @@ ol.steps{margin:0;padding-left:20px;font-size:14px;line-height:1.6}
 <body>
 <header class="top">
   <div class="wrap">
-    <div class="r1">
-      <button class="navb" id="prevWk" type="button" aria-label="Previous week"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg></button>
-      <div class="wk">
-        <div class="wk-n" id="wkN">Week 1 of 12</div>
-        <div class="wk-d"><span id="wkD"></span><button class="linkb" id="thisWk" type="button" hidden>This week</button></div>
-      </div>
-      <button class="navb" id="nextWk" type="button" aria-label="Next week"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
-    </div>
     <div class="bar" id="bar"></div>
     <div class="r2">
-      <div class="r2-l"><b id="setsDone">0 / 88</b> <span class="ctl-l">sets</span><small id="timeLeft"></small></div>
+      <div class="r2-l"><b id="setsDone">0 / 88</b> <span class="ctl-l">sets</span> <span class="badge" id="deloadTag" hidden>Deload</span><small id="timeLeft"></small></div>
     </div>
   </div>
 </header>
